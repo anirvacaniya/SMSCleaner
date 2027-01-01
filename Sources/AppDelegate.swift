@@ -550,8 +550,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     }
 
     func controlTextDidChange(_ obj: Notification) {
-        if let tv = searchField.currentEditor() as? NSTextView, tv.hasMarkedText() { return }
         debounce?.cancel()
+        if let tv = searchField.currentEditor() as? NSTextView, tv.hasMarkedText() { return }
         let w = DispatchWorkItem { [weak self] in self?.doSearch() }
         debounce = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: w)
@@ -807,6 +807,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
                 case .failure(let e):
                     if forward { self.redoStack.append(step) } else { self.undoStack.append(step) }
                     self.updateButtons()
+                    self.needsReloadFromDB = true
                     self.handleError(e, title: L10n.t("操作失败", "Action Failed"))
                 }
             }
@@ -890,6 +891,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
                     ), duration: 3.5)
                 case .failure(let e):
                     self.updateButtons()
+                    self.needsReloadFromDB = true
                     self.handleError(e, title: L10n.t("操作失败", "Action Failed"))
                 }
             }
@@ -928,6 +930,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         fuzzy: Bool? = nil,
         forceReload: Bool = false
     ) {
+        if forceReload { needsReloadFromDB = true }
         let token = nextSearchToken()
         let sc = scope ?? lastScope
         let fz = fuzzy ?? lastFuzzy
@@ -959,7 +962,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
                 switch r {
                 case .success(let res):
                     self.loadedMessages = res.all
-                    self.loadedStamp = db.currentStamp()
+                    self.loadedStamp = res.stamp
                     self.needsReloadFromDB = false
                     self.allResults = res.filtered
                     self.currentKeyword = kw
@@ -998,7 +1001,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
                 "\n\nNote: Deleting many items at once may trigger iCloud sync throttling. Batches under ~90 messages are recommended."
             )
             : ""
-        if currentKeyword.isEmpty && !filterActive && !viewingKept && msgs.count == results.count {
+        if currentKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !filterActive && !viewingKept && msgs.count == results.count {
             a.alertStyle = .critical
             a.messageText = L10n.t(
                 "当前没有搜索关键词，将把全部 \(msgs.count) 条消息移入“最近删除”！",
@@ -1054,6 +1057,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
                     ), duration: 3.5)
                 case .failure(let e):
                     self.updateButtons()
+                    self.needsReloadFromDB = true
                     self.handleError(e, title: L10n.t("操作失败", "Action Failed"))
                 }
             }

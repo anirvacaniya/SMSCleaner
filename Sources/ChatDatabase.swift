@@ -48,7 +48,7 @@ final class ChatDatabase {
 
     @inline(__always)
     private static func appleDate(_ v: Int64) -> Date {
-        let secs = abs(v) > 1_000_000_000_000 ? Double(v) / 1e9 : Double(v)
+        let secs = v.magnitude > 1_000_000_000_000 ? Double(v) / 1e9 : Double(v)
         return Date(timeIntervalSinceReferenceDate: secs)
     }
 
@@ -60,7 +60,7 @@ final class ChatDatabase {
     @inline(__always)
     private static func colText(_ st: OpaquePointer?, _ idx: Int32) -> String {
         guard let p = sqlite3_column_text(st, idx) else { return "" }
-        return String(cString: p)
+        return String(decoding: UnsafeBufferPointer(start: p, count: Int(sqlite3_column_bytes(st, idx))), as: UTF8.self)
     }
 
     func openDB(write: Bool) throws -> OpaquePointer {
@@ -102,6 +102,7 @@ final class ChatDatabase {
     }
 
     func loadAllMessages(isCancelled: () -> Bool = { false }) throws -> [Msg] {
+        if isCancelled() { throw Cancelled() }
         let db = try openDB(write: false)
         defer { sqlite3_close(db) }
         guard hasRecoverableTable(db) else {
@@ -194,6 +195,7 @@ final class ChatDatabase {
                 isNamedGroup: isNamedGroup
             ))
         }
+        if isCancelled() { throw Cancelled() }
         return out
     }
 
@@ -242,7 +244,6 @@ final class ChatDatabase {
             try body(db)
             guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else {
                 let err = String(cString: sqlite3_errmsg(db))
-                sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
                 throw ToolError(msg: L10n.t("提交事务失败，已回滚：\(err)", "Commit failed and rolled back: \(err)"))
             }
             sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_PASSIVE, nil, nil)
@@ -270,54 +271,62 @@ final class ChatDatabase {
 
     @discardableResult
     func restoreFromRecentlyDeleted(_ msgs: [Msg]) throws -> Int {
-        var restored = 0
-        try withWriteTransaction { db in
-            let relink = "INSERT OR IGNORE INTO chat_message_join (chat_id, message_id, message_date) SELECT ?, ROWID, IFNULL(date, 0) FROM message WHERE ROWID = ?"
-            let stRelink = try prepare(db, relink)
-            defer { sqlite3_finalize(stRelink) }
-
-            let delRec = "DELETE FROM chat_recoverable_message_join WHERE chat_id = ? AND message_id = ?"
-            let stDel = try prepare(db, delRec)
-            defer { sqlite3_finalize(stDel) }
-
-            for m in msgs {
-                sqlite3_reset(stRelink)
-                sqlite3_bind_int64(stRelink, 1, m.chatID)
-                sqlite3_bind_int64(stRelink, 2, m.rowid)
-                try stepDone(db, stRelink)
-
-                sqlite3_reset(stDel)
-                sqlite3_bind_int64(stDel, 1, m.chatID)
-                sqlite3_bind_int64(stDel, 2, m.rowid)
-                try stepDone(db, stDel)
-                restored += Int(sqlite3_changes(db))
-            }
-        }
-        return restored
+        try transfer(msgs, restoring: true)
+        return msgs.count
     }
 
     func moveToRecentlyDeleted(_ msgs: [Msg]) throws {
+        try transfer(msgs, restoring: false)
+    }
+
+    // 同一写事务内核实消息身份、原关联和目标关联。任意一项变化都回滚整批。
+    private func transfer(_ msgs: [Msg], restoring: Bool) throws {
+        guard !msgs.isEmpty else { return }
         try withWriteTransaction { db in
-            let insSQL = "INSERT OR IGNORE INTO chat_recoverable_message_join (chat_id, message_id, delete_date, ck_sync_state) VALUES (?,?,?,0)"
-            let stIns = try prepare(db, insSQL)
-            defer { sqlite3_finalize(stIns) }
-
-            let unlinkSQL = "DELETE FROM chat_message_join WHERE chat_id = ? AND message_id = ?"
-            let stUnlink = try prepare(db, unlinkSQL)
-            defer { sqlite3_finalize(stUnlink) }
-
+            let active = "chat_message_join"
+            let deleted = "chat_recoverable_message_join"
+            let source = restoring ? deleted : active
+            let target = restoring ? active : deleted
+            let state = try prepare(db, """
+                SELECT IFNULL(m.guid,''), m.date,
+                    EXISTS(SELECT 1 FROM \(source) WHERE chat_id=?1 AND message_id=?2),
+                    EXISTS(SELECT 1 FROM \(target) WHERE chat_id=?1 AND message_id=?2)
+                FROM message m JOIN chat c ON c.ROWID=?1 WHERE m.ROWID=?2
+                """)
+            defer { sqlite3_finalize(state) }
+            let add = try prepare(db, restoring
+                ? "INSERT INTO chat_message_join(chat_id,message_id,message_date) SELECT ?1,ROWID,IFNULL(date,0) FROM message WHERE ROWID=?2"
+                : "INSERT INTO chat_recoverable_message_join(chat_id,message_id,delete_date,ck_sync_state) VALUES (?1,?2,?3,0)")
+            defer { sqlite3_finalize(add) }
+            let remove = try prepare(db, "DELETE FROM \(source) WHERE chat_id=?1 AND message_id=?2")
+            defer { sqlite3_finalize(remove) }
             let now = Self.appleNow()
+            let changed = ToolError(msg: L10n.t("消息或会话已变化，整批操作已回滚。请刷新后重试。",
+                                                "Message or conversation changed. Batch rolled back. Refresh and retry."))
             for m in msgs {
-                sqlite3_reset(stIns)
-                sqlite3_bind_int64(stIns, 1, m.chatID)
-                sqlite3_bind_int64(stIns, 2, m.rowid)
-                sqlite3_bind_int64(stIns, 3, now)
-                try stepDone(db, stIns)
-
-                sqlite3_reset(stUnlink)
-                sqlite3_bind_int64(stUnlink, 1, m.chatID)
-                sqlite3_bind_int64(stUnlink, 2, m.rowid)
-                try stepDone(db, stUnlink)
+                func bind(_ st: OpaquePointer) {
+                    sqlite3_reset(st)
+                    sqlite3_bind_int64(st, 1, m.chatID)
+                    sqlite3_bind_int64(st, 2, m.rowid)
+                }
+                func check(sourcePresent: Bool) throws -> Bool {
+                    bind(state)
+                    defer { sqlite3_reset(state) }
+                    guard sqlite3_step(state) == SQLITE_ROW,
+                          Self.colText(state, 0) == m.guid,
+                          Self.appleDate(sqlite3_column_int64(state, 1)) == m.date,
+                          (sqlite3_column_int(state, 2) != 0) == sourcePresent else { throw changed }
+                    return sqlite3_column_int(state, 3) != 0
+                }
+                if try !check(sourcePresent: true) {
+                    bind(add)
+                    if !restoring { sqlite3_bind_int64(add, 3, now) }
+                    try stepDone(db, add)
+                    guard sqlite3_changes(db) == 1 else { throw changed }
+                }
+                bind(remove)
+                try stepDone(db, remove)
+                guard sqlite3_changes(db) == 1, try check(sourcePresent: false) else { throw changed }
             }
         }
     }
@@ -332,7 +341,10 @@ final class ChatDatabase {
             dir = (baseDir as NSString).appendingPathComponent("chat.db-backup-\(stamp)-\(suffix)")
             suffix += 1
         }
-        try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: baseDir, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        var complete = false
+        defer { if !complete { try? fm.removeItem(atPath: dir) } }
 
         let destPath = (dir as NSString).appendingPathComponent("chat.db")
         let src = try openDB(write: false)
@@ -343,33 +355,38 @@ final class ChatDatabase {
               let dstDB = dst else {
             let err = dst.map { String(cString: sqlite3_errmsg($0)) } ?? "open failed"
             if let d = dst { sqlite3_close(d) }
-            try? fm.removeItem(atPath: dir)
             throw ToolError(msg: L10n.t("创建备份失败：\(err)", "Failed to create backup: \(err)"))
         }
         defer { sqlite3_close(dstDB) }
 
         guard let backup = sqlite3_backup_init(dstDB, "main", src, "main") else {
             let err = String(cString: sqlite3_errmsg(dstDB))
-            try? fm.removeItem(atPath: dir)
             throw ToolError(msg: L10n.t("初始化在线备份失败：\(err)", "Failed to initialize online backup: \(err)"))
         }
 
         var rc: Int32
+        var retries = 0
         repeat {
             rc = sqlite3_backup_step(backup, 256)
             if rc == SQLITE_BUSY || rc == SQLITE_LOCKED {
+                retries += 1
+                if retries >= 100 { break }
                 sqlite3_sleep(50)
             }
         } while rc == SQLITE_OK || rc == SQLITE_BUSY || rc == SQLITE_LOCKED
 
-        sqlite3_backup_finish(backup)
-        guard rc == SQLITE_DONE else {
+        let result = sqlite3_backup_finish(backup)
+        guard rc == SQLITE_DONE, result == SQLITE_OK else {
             let err = String(cString: sqlite3_errmsg(dstDB))
-            try? fm.removeItem(atPath: dir)
             throw ToolError(msg: L10n.t("在线备份未完成：\(err)", "Online backup incomplete: \(err)"))
         }
         // 将备份库转换为独立 DELETE 日志模式，确保只读工具可直接打开而无需 -wal/-shm
-        sqlite3_exec(dstDB, "PRAGMA journal_mode = DELETE", nil, nil, nil)
+        let mode = try prepare(dstDB, "PRAGMA journal_mode = DELETE")
+        defer { sqlite3_finalize(mode) }
+        guard sqlite3_step(mode) == SQLITE_ROW, Self.colText(mode, 0).lowercased() == "delete" else {
+            throw ToolError(msg: L10n.t("无法生成独立备份。", "Failed to finalize standalone backup."))
+        }
+        complete = true
         return dir
     }
 }

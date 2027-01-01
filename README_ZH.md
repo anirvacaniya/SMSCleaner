@@ -4,6 +4,12 @@
 
 一款面向 macOS 14+ 的原生 AppKit 桌面工具，用于快速检索本机「信息（Messages）」数据库（`~/Library/Messages/chat.db`），并将选中的垃圾短信或验证码批量移入系统的「最近删除」。仅需 Command Line Tools 即可编译，无第三方依赖。
 
+## v1.0.4 更新
+
+- 移入“最近删除”或恢复时，逐条核对消息身份与会话关联。任何一条操作失败，整批回滚。
+- 输入法组词时取消旧搜索，操作失败后重新读取数据库，避免继续显示过期结果。
+- 完成备份前检查数据库能否独立使用，失败时清除本次创建的不完整备份目录。
+
 ## 工作原理
 
 - macOS 14 及以上版本的「最近删除」由 `chat.db` 中的 `chat_recoverable_message_join` 表记录。
@@ -93,6 +99,7 @@ SMSCleaner/
 │   ├── AppIcon.png             # 高清图标预览
 │   └── readme_icon.png         # README 标题图标
 ├── Tools/
+│   ├── VerifyDatabase.swift    # 独立测试库的备份与事务回归测试
 │   └── icon.swift              # CoreGraphics 图标回退生成脚本
 ├── build.sh                    # 编译、打包与签名脚本
 ├── LICENSE                     # GNU GPL v3.0

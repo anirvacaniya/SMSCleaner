@@ -12,7 +12,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/en.lproj" "$APP/Contents
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
-swiftc -O Sources/*.swift -o "$APP/Contents/MacOS/SMSCleaner" -framework Cocoa
+swiftc -O -target "$(uname -m)-apple-macos14.0" Sources/*.swift -o "$APP/Contents/MacOS/SMSCleaner" -framework Cocoa
 
 # ---- 图标：优先使用 Resources/AppIcon.icns，缺失时再用 Tools/icon.swift 生成 ----
 ICON_KEY=""
@@ -38,8 +38,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <key>CFBundleName</key><string>SMSCleaner</string>
     <key>CFBundleDisplayName</key><string>SMSCleaner</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.0.3</string>
-    <key>CFBundleVersion</key><string>4</string>
+    <key>CFBundleShortVersionString</key><string>1.0.4</string>
+    <key>CFBundleVersion</key><string>5</string>
     <key>CFBundleDevelopmentRegion</key><string>en</string>
     <key>CFBundleLocalizations</key>
     <array>

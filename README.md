@@ -4,6 +4,12 @@ English | [中文](README_ZH.md)
 
 A native AppKit utility for macOS 14+ that lets you instantly search your local Apple Messages database (`~/Library/Messages/chat.db`) and batch-move unwanted SMS/verification codes into the system **Recently Deleted** folder. Builds with Command Line Tools alone and has zero third-party dependencies.
 
+## What’s new in v1.0.4
+
+- Before moving or restoring messages, SMSCleaner verifies each message and its conversation. If a change fails, the batch rolls back.
+- Search cancels pending requests during text composition and refreshes stale results after failed operations.
+- Backups are checked for standalone use. Failed attempts no longer leave incomplete backup folders.
+
 ## How It Works
 
 - On macOS 14 and later, Messages tracks **Recently Deleted** items in the `chat_recoverable_message_join` table of `chat.db`.
@@ -93,6 +99,7 @@ SMSCleaner/
 │   ├── AppIcon.png             # High-resolution icon preview
 │   └── readme_icon.png         # README header icon
 ├── Tools/
+│   ├── VerifyDatabase.swift    # Backup and transaction tests on a temporary database
 │   └── icon.swift              # Programmatic CoreGraphics fallback icon generator
 ├── build.sh                    # Build, packaging & ad-hoc signing script
 ├── LICENSE                     # GNU GPL v3.0
